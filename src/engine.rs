@@ -1730,6 +1730,12 @@ impl PSKKEngine {
             if let Some(first_char) = self.marker_first_key {
                 // Check if Kanchoku/simultaneous was already processed (second key exists)
                 if self.marker_second_key.is_some() {
+                    // A chord that was still waiting for another key (e.g.
+                    // i + o -> "こが", with no third key) is committed as plain
+                    // hiragana here. Flush it into the confirmed preedit so the
+                    // pending buffer does not leak into bunsetsu conversion.
+                    self.flush_pending();
+
                     // After Kanchoku/simultaneous input, determine next state
                     if self.engine_state == EngineState::ForcedPreedit {
                         // In forced preedit mode, stay in forced preedit after Kanchoku
@@ -1958,7 +1964,9 @@ impl PSKKEngine {
             return self.build_preedit_output();
         }
 
-        if self.marker_state == MarkerState::FirstPressed || self.marker_state == MarkerState::FirstReleased {
+        if (self.marker_state == MarkerState::FirstPressed || self.marker_state == MarkerState::FirstReleased)
+            && self.marker_second_key.is_none()
+        {
             // Second key pressed - check if it's simultaneous input first, then try Kanchoku
             self.marker_second_key = Some(c);
             self.marker_keys_held.insert(c.to_string());
@@ -1976,16 +1984,16 @@ impl PSKKEngine {
                 debug!("Checking simultaneous: pending='{}' + key='{}' → output={:?}, pending={:?}", 
                           self.preedit_pending, c, simul_output, simul_pending);
                 
-                // Check if we got a pending result (simultaneous input detected)
-                // Simultaneous input returns empty output and the result in pending
+                // A non-empty pending is an intermediate chord prefix, not a
+                // completed chord: the shipped layout builds e.g.
+                // i + o -> "こが" and only i + o + f -> "びょ". Keep it pending
+                // so a third (or, for longer custom layouts, further) key can
+                // complete the chord instead of committing the prefix early.
                 if let Some(ref pending_result) = simul_pending {
                     if !pending_result.is_empty() && simul_output.as_ref().map_or(true, |o| o.is_empty()) {
-                        debug!("Simultaneous input found: '{}' + '{}' → '{}' (in pending)", first_char, c, pending_result);
-                        self.preedit_hiragana.push_str(pending_result);
-                        self.preedit_pending.clear();
-                        self.preedit_string = self.preedit_hiragana.clone();
-                        
-                        self.marker_state = MarkerState::KanchokuSecondPressed;
+                        debug!("Simultaneous chord prefix: '{}' + '{}' → '{}' (waiting for more keys)", first_char, c, pending_result);
+                        self.preedit_pending = pending_result.clone();
+                        self.preedit_string = format!("{}{}", self.preedit_hiragana, self.preedit_pending);
                         return self.build_preedit_output();
                     }
                 }
@@ -2071,6 +2079,52 @@ impl PSKKEngine {
             output.marker_state = self.marker_state;
             output.engine_state = self.get_engine_state();
             return output;
+        }
+
+        if (self.marker_state == MarkerState::FirstPressed || self.marker_state == MarkerState::FirstReleased)
+            && self.marker_second_key.is_some()
+        {
+            // Third (or later) key while a chord prefix is pending. The first
+            // two keys produced only an intermediate prefix (e.g. i + o ->
+            // "こが"); this key may complete a three-key chord (i + o + f ->
+            // "びょ"). Keep the unconfirmed prefix in `preedit_pending` until
+            // the chord resolves, so it is not committed early.
+            self.marker_keys_held.insert(c.to_string());
+            debug!("Chord continuation key '{}' pressed (state={:?}), pending='{}'",
+                      c, self.marker_state, self.preedit_pending);
+
+            let (simul_output, simul_pending) = self.simul_processor.get_layout_output(
+                &self.preedit_pending,
+                &c.to_string(),
+                true,
+            );
+
+            debug!("Checking chord continuation: pending='{}' + key='{}' → output={:?}, pending={:?}",
+                      self.preedit_pending, c, simul_output, simul_pending);
+
+            // Still an intermediate prefix: wait for the key that completes the
+            // chord (layouts can in principle be longer than three keys).
+            if let Some(ref pending_result) = simul_pending {
+                if !pending_result.is_empty() && simul_output.as_ref().map_or(true, |o| o.is_empty()) {
+                    self.preedit_pending = pending_result.clone();
+                    self.preedit_string = format!("{}{}", self.preedit_hiragana, self.preedit_pending);
+                    return self.build_preedit_output();
+                }
+            }
+
+            // The chord resolved (or the key is not part of it): fold the
+            // result into the confirmed preedit. No Kanchoku lookup here -
+            // Kanchoku is a two-stroke input, so the second key already had its
+            // chance and the chord prefix takes precedence.
+            if let Some(ref out) = simul_output {
+                if !out.is_empty() {
+                    self.preedit_hiragana.push_str(out);
+                }
+            }
+            self.preedit_pending = simul_pending.unwrap_or_default();
+            self.preedit_string = format!("{}{}", self.preedit_hiragana, self.preedit_pending);
+            self.marker_state = MarkerState::KanchokuSecondPressed;
+            return self.build_preedit_output();
         }
 
         if self.marker_state == MarkerState::KanchokuSecondPressed {
@@ -2620,6 +2674,7 @@ impl PSKKEngine {
         self.reset_preedit();
         self.marker_state = MarkerState::Idle;
         self.marker_first_key = None;
+        self.marker_second_key = None;
         self.marker_keys_held.clear();
         self.pressed_keys.clear();
         self.marker_had_input = false;
@@ -2964,6 +3019,117 @@ mod tests {
         engine.process_key_event(Some('o'), "o", false, None);
         let o = engine.process_key_event(None, "space", false, None);
         assert_eq!(o.engine_state, EngineState::Bunsetsu);
+    }
+
+    /// A layout where i + o is only an intermediate prefix ("こが") and the
+    /// three-key chord i + o + f resolves to "びょ", mirroring shingeta.
+    fn create_three_key_chord_test_engine() -> PSKKEngine {
+        let mut engine = create_chord_test_engine();
+        engine.simul_processor = SimultaneousInputProcessor::new(Some(vec![
+            ("i".to_string(), "".to_string(), "こ".to_string(), Some(0)),
+            ("o".to_string(), "".to_string(), "が".to_string(), Some(0)),
+            ("f".to_string(), "".to_string(), "ん".to_string(), Some(0)),
+            ("こo".to_string(), "".to_string(), "こが".to_string(), Some(80)),
+            ("こがf".to_string(), "びょ".to_string(), "".to_string(), Some(80)),
+        ]));
+        engine
+    }
+
+    #[test]
+    fn three_key_chord_under_marker_enters_bunsetsu() {
+        let mut engine = create_three_key_chord_test_engine();
+        engine.set_mode(ProtoInputMode::Hiragana);
+
+        engine.process_key_event(None, "space", true, None);
+        engine.process_key_event(Some('i'), "i", true, None);
+        let o = engine.process_key_event(Some('o'), "o", true, None);
+        assert!(o.commit_string.is_none(), "the chord prefix must not commit");
+        assert_eq!(
+            preedit_text(&o),
+            "こが",
+            "i + o is only an intermediate three-key chord prefix"
+        );
+
+        let o = engine.process_key_event(Some('f'), "f", true, None);
+        assert!(o.commit_string.is_none());
+        assert_eq!(preedit_text(&o), "びょ", "i + o + f must resolve the chord");
+
+        engine.process_key_event(Some('f'), "f", false, None);
+        engine.process_key_event(Some('o'), "o", false, None);
+        engine.process_key_event(Some('i'), "i", false, None);
+        let o = engine.process_key_event(None, "space", false, None);
+        assert_eq!(
+            o.engine_state,
+            EngineState::Bunsetsu,
+            "the chord must become the first letters of a new bunsetsu"
+        );
+        assert_eq!(preedit_text(&o), "びょ");
+    }
+
+    #[test]
+    fn three_key_chord_survives_space_release_before_keys() {
+        let mut engine = create_three_key_chord_test_engine();
+        engine.set_mode(ProtoInputMode::Hiragana);
+
+        engine.process_key_event(None, "space", true, None);
+        engine.process_key_event(Some('i'), "i", true, None);
+        engine.process_key_event(Some('o'), "o", true, None);
+        engine.process_key_event(Some('f'), "f", true, None);
+
+        // Fast typing releases the marker before the character keys.
+        let o = engine.process_key_event(None, "space", false, None);
+        assert_eq!(o.engine_state, EngineState::Bunsetsu);
+        assert_eq!(preedit_text(&o), "びょ");
+
+        let o = engine.process_key_event(Some('f'), "f", false, None);
+        assert_eq!(o.engine_state, EngineState::Bunsetsu);
+        assert_eq!(preedit_text(&o), "びょ");
+    }
+
+    #[test]
+    fn shingeta_three_key_chord_under_marker() {
+        let layout_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("data/layouts/shingeta.json");
+        let layout_json = std::fs::read_to_string(&layout_path).expect("shipped shingeta layout");
+        let layout: Vec<crate::simultaneous_processor::RawLayoutEntry> =
+            serde_json::from_str(&layout_json).expect("layout entries");
+        let mut engine = create_chord_test_engine();
+        engine.simul_processor = SimultaneousInputProcessor::new(Some(layout));
+        engine.set_mode(ProtoInputMode::Hiragana);
+
+        engine.process_key_event(None, "space", true, None);
+        engine.process_key_event(Some('i'), "i", true, None);
+        let o = engine.process_key_event(Some('o'), "o", true, None);
+        assert_eq!(preedit_text(&o), "こが");
+        let o = engine.process_key_event(Some('f'), "f", true, None);
+        assert_eq!(preedit_text(&o), "びょ");
+
+        engine.process_key_event(Some('f'), "f", false, None);
+        engine.process_key_event(Some('o'), "o", false, None);
+        engine.process_key_event(Some('i'), "i", false, None);
+        let o = engine.process_key_event(None, "space", false, None);
+        assert_eq!(o.engine_state, EngineState::Bunsetsu);
+        assert_eq!(preedit_text(&o), "びょ");
+    }
+
+    #[test]
+    fn two_key_chord_prefix_without_third_key_commits_as_hiragana() {
+        let mut engine = create_three_key_chord_test_engine();
+        engine.set_mode(ProtoInputMode::Hiragana);
+
+        engine.process_key_event(None, "space", true, None);
+        engine.process_key_event(Some('i'), "i", true, None);
+        engine.process_key_event(Some('o'), "o", true, None);
+        engine.process_key_event(Some('o'), "o", false, None);
+        engine.process_key_event(Some('i'), "i", false, None);
+
+        let o = engine.process_key_event(None, "space", false, None);
+        assert_eq!(o.engine_state, EngineState::Bunsetsu);
+        assert_eq!(
+            preedit_text(&o),
+            "こが",
+            "an unfinished chord prefix is committed as plain hiragana"
+        );
     }
 
     /// Regression: releasing the marker (space) *before* the character keys of a
