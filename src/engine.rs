@@ -1065,7 +1065,10 @@ impl PSKKEngine {
         }
 
         if is_pressed {
-            // Handle arrow keys: in Converting mode they navigate, otherwise commit + passthrough
+            // Up/down move between candidates while converting. Left/right
+            // commit the current candidate (the visible preedit) and pass the
+            // arrow through, so the application moves its cursor instead of
+            // the selection being walked across bunsetsu segments.
             match key_name {
                 "Down" | "ArrowDown" => {
                     if self.suggestion_selected {
@@ -1097,9 +1100,7 @@ impl PSKKEngine {
                     }
                 }
                 "Right" | "ArrowRight" => {
-                    if self.engine_state == EngineState::Converting {
-                        return self.handle_right_arrow();
-                    } else if !self.preedit_string.is_empty() {
+                    if !self.preedit_string.is_empty() {
                         let commit = self.preedit_string.clone();
                         self.reset_state();
                         let mut output = EngineOutput::commit(commit, self.mode);
@@ -1108,9 +1109,7 @@ impl PSKKEngine {
                     }
                 }
                 "Left" | "ArrowLeft" => {
-                    if self.engine_state == EngineState::Converting {
-                        return self.handle_left_arrow();
-                    } else if !self.preedit_string.is_empty() {
+                    if !self.preedit_string.is_empty() {
                         let commit = self.preedit_string.clone();
                         self.reset_state();
                         let mut output = EngineOutput::commit(commit, self.mode);
@@ -2362,24 +2361,6 @@ impl PSKKEngine {
             }
         }
         
-        self.build_conversion_output()
-    }
-
-    fn handle_right_arrow(&mut self) -> EngineOutput {
-        if self.engine_state != EngineState::Converting || !self.henkan_processor.is_bunsetsu_mode() {
-            return EngineOutput::passthrough(self.mode);
-        }
-        
-        self.henkan_processor.next_bunsetsu();
-        self.build_conversion_output()
-    }
-
-    fn handle_left_arrow(&mut self) -> EngineOutput {
-        if self.engine_state != EngineState::Converting || !self.henkan_processor.is_bunsetsu_mode() {
-            return EngineOutput::passthrough(self.mode);
-        }
-        
-        self.henkan_processor.previous_bunsetsu();
         self.build_conversion_output()
     }
 
@@ -4346,6 +4327,46 @@ mod tests {
         assert_eq!(output.commit_string, Some("愛".to_string()));
         assert!(!output.consumed);
         assert!(engine.preedit_string.is_empty());
+    }
+
+    fn create_bunsetsu_conversion_engine() -> PSKKEngine {
+        let mut engine = create_test_engine();
+        engine.set_mode(ProtoInputMode::Hiragana);
+        install_shipped_crf_model(&mut engine);
+        engine.preedit_string = "わがはいはねこである".to_string();
+        engine.preedit_hiragana = engine.preedit_string.clone();
+        let output = engine.trigger_conversion();
+        assert!(output.show_candidates);
+        assert!(engine.henkan_processor.is_bunsetsu_mode());
+        engine
+    }
+
+    /// Left/right arrows used to walk the bunsetsu segments while converting,
+    /// which shifted the selected segment instead of leaving the IME. They must
+    /// commit the current candidate (the visible preedit) and pass the arrow
+    /// through so the application moves its cursor.
+    #[test]
+    fn left_right_in_bunsetsu_conversion_commit_and_pass_the_arrow() {
+        for arrow in ["Right", "Left"] {
+            let mut engine = create_bunsetsu_conversion_engine();
+            let expected = engine.preedit_string.clone();
+            assert!(!expected.is_empty());
+
+            let output = engine.process_key_event(None, arrow, true, None);
+            assert_eq!(
+                output.commit_string.as_deref(),
+                Some(expected.as_str()),
+                "{arrow} must commit the selected conversion candidate"
+            );
+            assert!(!output.consumed, "{arrow} must reach the application");
+            assert_eq!(engine.engine_state, EngineState::Normal);
+            assert!(engine.preedit_string.is_empty());
+            assert!(!engine.henkan_processor.is_bunsetsu_mode());
+
+            let release = engine.process_key_event(None, arrow, false, None);
+            assert!(!release.consumed, "{arrow} release must also reach the application");
+            assert!(release.commit_string.is_none());
+        }
     }
 
     #[test]
